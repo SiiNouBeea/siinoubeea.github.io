@@ -85,14 +85,42 @@ export async function detectEncoding(blob) {
   if (head.length >= 3 && head[0] === 0xEF && head[1] === 0xBB && head[2] === 0xBF) return 'utf-8-sig';
   if (head.length >= 2 && head[0] === 0xFF && head[1] === 0xFE) return 'utf-16le';
   if (head.length >= 2 && head[0] === 0xFE && head[1] === 0xFF) return 'utf-16be';
+
+  // UTF-16 无 BOM 检测：数据库工具的「Unicode」导出常没有 BOM。
+  // 文本特征是大量 0x00 字节（ASCII/中文的高位或低位字节恒为 0）。
+  if (head.length >= 16) {
+    const n = Math.min(head.length - (head.length % 2), 512);
+    let evenZero = 0;
+    let oddZero = 0;
+    for (let i = 0; i < n; i++) {
+      if (head[i] === 0) { if (i % 2 === 0) evenZero++; else oddZero++; }
+    }
+    if (oddZero / n > 0.25 || evenZero / n > 0.25) {
+      // 用可读性评分决定 LE / BE（UTF-16LE：ASCII 字节在偶位）
+      const sample = head.subarray(0, n);
+      const score = (s) => (s.match(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffefA-Za-z0-9,.;:%()（）-]/g) || []).length / s.length;
+      const le = score(new TextDecoder('utf-16le').decode(sample));
+      const be = score(new TextDecoder('utf-16be').decode(sample));
+      return le >= be ? 'utf-16le' : 'utf-16be';
+    }
+  }
+
   // 去掉末尾可能被截断的多字节序列，避免误判
   const probe = head.subarray(0, Math.max(0, head.length - 4));
+  let utf8Text = null;
   try {
-    new TextDecoder('utf-8', { fatal: true }).decode(probe);
+    utf8Text = new TextDecoder('utf-8', { fatal: true }).decode(probe);
+  } catch (_) { /* 不是合法 UTF-8 */ }
+
+  if (utf8Text !== null) {
+    // GBK 陷阱字防御：约 9% 的 GBK 汉字字节组合恰好是合法 UTF-8。
+    // 被 UTF-8 误读后会产生 C1 控制字符（U+007F-U+009F）或私用区字符，
+    // 正常中文文本绝不会包含它们 —— 一旦出现，按 GBK 解。
+    if (/[\u007f-\u009f\ue000-\uf8ff]/.test(utf8Text)) return 'gbk';
     return 'utf-8';
-  } catch (_) {
-    try { new TextDecoder('gbk'); return 'gbk'; } catch (__) { return 'utf-8'; }
   }
+
+  try { new TextDecoder('gbk'); return 'gbk'; } catch (_) { return 'utf-8'; }
 }
 
 /** 按编码流式解码成字符串分片 */
@@ -170,6 +198,13 @@ export function csvStream(blob) {
   return (async function* () {
     const enc = await detectEncoding(blob);
     yield* parseCsvStream(decodedChunks(blob, enc));
+  })();
+}
+
+/** 按指定编码读取（用于工具自己写出的中间文件，不做嗅探） */
+export function csvStreamEncoded(blob, encoding) {
+  return (async function* () {
+    yield* parseCsvStream(decodedChunks(blob, encoding));
   })();
 }
 

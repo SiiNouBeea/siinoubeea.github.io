@@ -11,7 +11,7 @@
 import { openXlsx, writeXlsx, writeXlsxSheets, sanitizeSheetName, looksLikeHeader, alignRow } from './xlsx.js';
 import { ZipWriter } from './zip.js';
 import {
-  CsvWriter, csvStream, readCsvHeader, formatBytes, formatDuration,
+  CsvWriter, csvStream, csvStreamEncoded, readCsvHeader, formatBytes, formatDuration,
 } from './csv.js';
 
 /* ---------------- DOM ---------------- */
@@ -454,10 +454,22 @@ function readOptions() {
     sheetMode: $('optSheet').value,
     dateMode: $('optDate').value,
     encoding: $('optEncoding').value,
+    inputEncoding: $('optInEnc') ? $('optInEnc').value : 'auto',
     outFormat: $('optFormat').value,
     addSource: $('optSource').checked,
     keepParts: $('optParts').checked,
   };
+}
+
+/**
+ * 生成某个源的行迭代器。
+ * - 外部文件：按「输入编码」选项（auto = 嗅探）
+ * - 工具自己写出的中间文件：直接用写出时的编码，绝不嗅探
+ */
+function rowsOf(blob, knownEnc, opts) {
+  if (knownEnc) return csvStreamEncoded(blob, knownEnc);
+  const forced = opts && opts.inputEncoding && opts.inputEncoding !== 'auto' ? opts.inputEncoding : null;
+  return forced ? csvStreamEncoded(blob, forced) : csvStream(blob);
 }
 
 function sameArr(a, b) {
@@ -584,7 +596,7 @@ async function mergeCsvs(items, writer, opts) {
     let first = true;
     let n = 0;
 
-    for await (const row of csvStream(items[i].blob)) {
+    for await (const row of rowsOf(items[i].blob, items[i].enc, opts)) {
       if (ctx.cancelled()) throw new CancelError();
       if (first) { first = false; ctx.sub(0.05); continue; }
       if (!row.length || !row.some((v) => v !== '')) continue;
@@ -626,7 +638,7 @@ async function mergeInto(target, fmt, items, store, opts) {
 
     if (target.download) {
       const outTmp = await store.create('__out.xlsx');
-      await writeXlsx(outTmp, csvStream(srcBlob), {
+      await writeXlsx(outTmp, csvStreamEncoded(srcBlob, opts.encoding), {
         shouldCancel: () => state.cancelled,
         onProgress: onProg,
       });
@@ -635,7 +647,7 @@ async function mergeInto(target, fmt, items, store, opts) {
       log(`  已生成 ${target.name} 并开始下载`);
     } else if (target.store) {
       const outTmp = await store.create(target.name);
-      await writeXlsx(outTmp, csvStream(srcBlob), {
+      await writeXlsx(outTmp, csvStreamEncoded(srcBlob, opts.encoding), {
         shouldCancel: () => state.cancelled,
         onProgress: onProg,
       });
@@ -644,7 +656,7 @@ async function mergeInto(target, fmt, items, store, opts) {
       const fs = await fileSink(target.handle);
       state.outSink = fs;
       try {
-        const res = await writeXlsx(fs.sink, csvStream(srcBlob), {
+        const res = await writeXlsx(fs.sink, csvStreamEncoded(srcBlob, opts.encoding), {
           shouldCancel: () => state.cancelled,
           onProgress: onProg,
         });
@@ -705,7 +717,7 @@ async function mergeIntoSheets(target, items, store, opts) {
     name: it.name.replace(/\.(xlsx|xlsm|csv)$/i, ''),
     rows: (async function* () {
       ctx.sub(idx / Math.max(1, items.length), `写入 ${shortName(it.name, 22)}`);
-      yield* csvStream(it.blob);
+      yield* rowsOf(it.blob, it.enc, opts);
       ctx.sub((idx + 1) / Math.max(1, items.length), `完成 ${shortName(it.name, 22)}`);
     })(),
   }));
@@ -902,7 +914,8 @@ async function runJob(mode) {
     let partFiles = [];
 
     if (mode === 'merge_csv') {
-      items = files.map((f) => ({ name: f.name, blob: f.file }));
+      const srcEnc = opts.inputEncoding !== 'auto' ? opts.inputEncoding : null;
+      items = files.map((f) => ({ name: f.name, blob: f.file, enc: srcEnc }));
       log(`共 ${files.length} 个 CSV，开始合并`);
       log('');
     } else {
@@ -939,7 +952,7 @@ async function runJob(mode) {
       log(`阶段 1 完成：${partFiles.length} 个 CSV，合计 ${stage1Rows.toLocaleString()} 行`);
       log('');
 
-      for (const p of partFiles) items.push({ name: p, blob: await store.blob(p) });
+      for (const p of partFiles) items.push({ name: p, blob: await store.blob(p), enc: opts.encoding });
     }
 
     /* ========== 阶段二 ========== */
@@ -1069,7 +1082,7 @@ async function runBatch() {
         ctx.sub(0);
 
         if (f.kind === 'csv') {
-          items.push({ name: f.name, blob: f.file });
+          items.push({ name: f.name, blob: f.file, enc: opts.inputEncoding !== 'auto' ? opts.inputEncoding : null });
           ctx.sub(1);
           continue;
         }
@@ -1079,7 +1092,7 @@ async function runBatch() {
         try {
           await convertXlsxToCsv(f.file, f.name, t, opts);
           await t.close();
-          items.push({ name: f.name, blob: await store.blob(partName) });
+          items.push({ name: f.name, blob: await store.blob(partName), enc: opts.encoding });
         } catch (e) {
           try { await t.close(); } catch (_) { /* 忽略 */ }
           if (e instanceof CancelError) throw e;

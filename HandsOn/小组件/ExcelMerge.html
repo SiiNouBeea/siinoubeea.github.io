@@ -114,7 +114,19 @@
                             </label>
 
                             <label class="option">
-                                <span class="option-label">CSV 编码</span>
+                                <span class="option-label">输入编码</span>
+                                <select id="optInEnc">
+                                    <option value="auto">自动嗅探（推荐）</option>
+                                    <option value="utf-8">强制 UTF-8</option>
+                                    <option value="utf-8-sig">强制 UTF-8 带 BOM</option>
+                                    <option value="gbk">强制 GBK / ANSI</option>
+                                    <option value="utf-16le">强制 UTF-16LE</option>
+                                </select>
+                                <span class="option-hint">CSV 源文件出现乱码时，可手动指定编码重跑</span>
+                            </label>
+
+                            <label class="option">
+                                <span class="option-label">输出编码</span>
                                 <select id="optEncoding">
                                     <option value="utf-8">UTF-8（无 BOM，推荐系统导入）</option>
                                     <option value="utf-8-sig">UTF-8 带 BOM（Excel 双击不乱码）</option>
