@@ -48,6 +48,7 @@
                     <span class="tool-badge">🔒 全程本地处理，文件不上传</span>
                     <span class="tool-badge">🌊 流式读写，几百万行也不爆内存</span>
                     <span class="tool-badge">🧩 多工作表 · 超 104 万行自动分表</span>
+                    <span class="tool-badge">📁 文件夹批量合并 · 可打包 ZIP</span>
                 </div>
 
                 <p class="tool-tip" id="capTip" hidden></p>
@@ -87,6 +88,14 @@
                         <h2 class="panel-title"><span class="step">2</span>选项</h2>
 
                         <div class="option-grid">
+                            <label class="option">
+                                <span class="option-label">合并方式</span>
+                                <select id="optMerge">
+                                    <option value="append">数据追加（所有数据接到一张表）</option>
+                                    <option value="sheets">按 sheet 页（每个文件一张工作表，表名 = 文件名）</option>
+                                </select>
+                            </label>
+
                             <label class="option">
                                 <span class="option-label">工作表</span>
                                 <select id="optSheet">
@@ -134,6 +143,26 @@
                             </label>
                         </div>
                     </section>
+
+                    <section class="panel">
+                        <h2 class="panel-title"><span class="step">📁</span>文件夹批量合并</h2>
+                        <p class="panel-sub">
+                            添加多个文件夹：每个文件夹里的所有 xlsx / csv 各自合并成一个文件，文件名 = 文件夹名，逐个文件夹依次输出。
+                            合并方式用上方「合并方式」（数据追加 / 按 sheet 页）。
+                        </p>
+                        <div class="batch-actions">
+                            <button type="button" class="btn btn-secondary btn-sm" id="pickBatchFolder">＋ 添加文件夹</button>
+                            <button type="button" class="btn btn-ghost btn-sm" id="clearFolders">清空</button>
+                        </div>
+                        <ul class="file-list" id="folderList"></ul>
+                        <p class="panel-sub" id="folderHint">
+                            尚未添加文件夹。选一个父文件夹可一次勾选多个子文件夹；散落各处的文件夹可以多次添加或直接拖进上方拖放区。
+                        </p>
+                        <label class="checkbox">
+                            <input type="checkbox" id="optZip">
+                            <span>全部完成后打包导出为一个 ZIP（内含各文件夹的合并文件）</span>
+                        </label>
+                    </section>
                 </div>
 
                 <!-- ---------- 右列：执行 + 进度 + 结果 ---------- -->
@@ -149,6 +178,9 @@
                                 <button type="button" class="btn btn-secondary" id="btnToCsv">仅转 CSV</button>
                                 <button type="button" class="btn btn-secondary" id="btnMergeCsv">仅合并已有 CSV</button>
                             </div>
+                            <button type="button" class="btn btn-secondary btn-block" id="btnBatchRun">
+                                按文件夹批量合并（每个文件夹一个文件，可打包 ZIP）
+                            </button>
                             <button type="button" class="btn btn-ghost btn-block" id="btnCancel" disabled>取消</button>
                         </div>
 
@@ -174,6 +206,8 @@
                     <section class="panel panel-tips">
                         <h2 class="panel-title">小贴士</h2>
                         <ul class="tips-list">
+                            <li><strong>想保留原始文件结构？</strong>合并方式选「按 sheet 页」：每个文件一张工作表，表名就是文件名。</li>
+                            <li><strong>多种文件分类合并？</strong>用「文件夹批量合并」：每个文件夹各出一个合并文件（文件名 = 文件夹名），可勾选打包成 ZIP。</li>
                             <li><strong>表头对不齐？</strong>工具按列名匹配，列顺序不一致也能对上；对不上的留空。</li>
                             <li><strong>就诊流水号变科学计数？</strong>15 位以上的数字一律按文本输出，不会走浮点。</li>
                             <li><strong>数据特别大？</strong>推荐输出 CSV；xlsx 超过 104 万行会自动拆成「数据2、数据3」。</li>
@@ -206,6 +240,28 @@
             </div>
         </div>
     </footer>
+
+    <!-- 子文件夹勾选弹窗（一次多选） -->
+    <div id="subFolderModal" class="sfm-overlay hidden">
+        <div class="sfm-card">
+            <div class="sfm-head">
+                <span>选择要批量合并的子文件夹</span>
+                <button type="button" id="sfmClose" class="close-btn" aria-label="关闭">×</button>
+            </div>
+            <p class="sfm-sub" id="sfmParent"></p>
+            <div class="sfm-list" id="sfmList"></div>
+            <label class="checkbox sfm-root-check">
+                <input type="checkbox" id="sfmIncludeRoot">
+                <span id="sfmRootLabel">把当前文件夹里的散装文件也作为一个合并任务</span>
+            </label>
+            <div class="sfm-foot">
+                <button type="button" class="btn btn-ghost btn-sm" id="sfmToggleAll">全选 / 反选</button>
+                <span class="sfm-foot-space"></span>
+                <button type="button" class="btn btn-secondary btn-sm" id="sfmCancel">取消</button>
+                <button type="button" class="btn btn-primary btn-sm" id="sfmConfirm">添加所选</button>
+            </div>
+        </div>
+    </div>
 
     <script type="module" src="js/excel_merge/app.js"></script>
     <script src="../../js/main.js"></script>

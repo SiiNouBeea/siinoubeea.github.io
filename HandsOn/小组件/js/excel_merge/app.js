@@ -8,7 +8,8 @@
    中间文件写进 OPFS（浏览器私有文件系统），不占内存、不上传。
    ============================================================ */
 
-import { openXlsx, writeXlsx, looksLikeHeader, alignRow } from './xlsx.js';
+import { openXlsx, writeXlsx, writeXlsxSheets, sanitizeSheetName, looksLikeHeader, alignRow } from './xlsx.js';
+import { ZipWriter } from './zip.js';
 import {
   CsvWriter, csvStream, readCsvHeader, formatBytes, formatDuration,
 } from './csv.js';
@@ -17,6 +18,7 @@ import {
 const $ = (id) => document.getElementById(id);
 const dropZone = $('dropZone');
 const fileListEl = $('fileList');
+const folderListEl = $('folderList');
 const fileHint = $('fileHint');
 const logBox = $('logBox');
 const barFill = document.querySelector('.bar-fill');
@@ -25,12 +27,14 @@ const pctText = $('pctText');
 const btnRun = $('btnRun');
 const btnToCsv = $('btnToCsv');
 const btnMergeCsv = $('btnMergeCsv');
+const btnBatchRun = $('btnBatchRun');
 const btnCancel = $('btnCancel');
 const resultPanel = $('resultPanel');
 const resultBody = $('resultBody');
 
 const state = {
   files: [],
+  folders: [],       // 文件夹批量任务 [{id, name, files:[{name,size,kind,file}]}]
   busy: false,
   cancelled: false,
   seq: 0,
@@ -178,6 +182,83 @@ function renderFiles() {
   dropZone.classList.toggle('has-files', state.files.length > 0);
 }
 
+/* ---------------- 文件夹批量任务 ---------------- */
+function renderFolders() {
+  folderListEl.textContent = '';
+  for (const t of state.folders) {
+    const li = document.createElement('li');
+    li.className = 'file-item';
+
+    const dot = document.createElement('span');
+    dot.className = 'file-kind file-kind-folder';
+    dot.textContent = '📁';
+
+    const nm = document.createElement('span');
+    nm.className = 'file-name';
+    nm.textContent = `${t.name}（${t.files.length} 个文件）`;
+    nm.title = t.name + '：' + t.files.map((f) => f.name).join('、');
+
+    const del = document.createElement('button');
+    del.className = 'file-del';
+    del.type = 'button';
+    del.setAttribute('aria-label', '移除');
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      if (state.busy) return;
+      state.folders = state.folders.filter((x) => x.id !== t.id);
+      renderFolders();
+    });
+
+    li.append(dot, nm, del);
+    folderListEl.appendChild(li);
+  }
+
+  const total = state.folders.reduce((a, t) => a + t.files.length, 0);
+  const hint = $('folderHint');
+  if (hint) {
+    hint.textContent = state.folders.length
+      ? `共 ${state.folders.length} 个文件夹、${total} 个文件；每个文件夹合并成一个「文件夹名.xlsx」`
+      : '尚未添加文件夹（也可把文件夹直接拖进上方拖放区）';
+  }
+}
+
+function addFolder(name, fileList) {
+  const items = [];
+  let skipped = 0;
+  for (const f of fileList) {
+    const base = f.name.split(/[\\/]/).pop();
+    if (isTempFile(base)) { skipped++; continue; }
+    const kind = kindOf(base);
+    if (!kind) { skipped++; continue; }
+    if (kind === 'xls-old') {
+      logWarn(`跳过（老的 .xls 格式）：${name}/${base}`);
+      skipped++;
+      continue;
+    }
+    items.push({ name: base, size: f.size, kind, file: f });
+  }
+  if (!items.length) {
+    logWarn(`文件夹「${name}」里没有可合并的 xlsx / csv 文件` + (skipped ? `（跳过 ${skipped} 个）` : ''));
+    return;
+  }
+  const dup = state.folders.some((t) => t.name === name && t.files.length === items.length);
+  if (dup) { logWarn(`文件夹「${name}」已添加过，跳过`); return; }
+  state.folders.push({ id: ++state.seq, name, files: items });
+  renderFolders();
+  log(`已添加文件夹「${name}」（${items.length} 个文件${skipped ? `，跳过 ${skipped} 个` : ''}）`);
+}
+
+async function collectFromDirHandle(dir, out, depth = 0) {
+  if (depth > 6) return;
+  for await (const h of dir.values()) {
+    if (h.kind === 'file') {
+      try { out.push(await h.getFile()); } catch (_) { /* 忽略单个文件错误 */ }
+    } else if (h.kind === 'directory') {
+      await collectFromDirHandle(h, out, depth + 1);
+    }
+  }
+}
+
 /* ---------------- 拖拽 / 选择 ---------------- */
 function collectEntry(entry, out, depth = 0) {
   return new Promise((resolve) => {
@@ -223,9 +304,20 @@ dropZone.addEventListener('drop', async (e) => {
       const en = it.webkitGetAsEntry && it.webkitGetAsEntry();
       if (en) entries.push(en);
     }
-    const out = [];
-    for (const en of entries) await collectEntry(en, out);
-    if (out.length) addFiles(out);
+    // 文件夹 → 每个顶层文件夹一个批量任务；文件 → 平铺列表
+    const flat = [];
+    let folderCount = 0;
+    for (const en of entries) {
+      if (en.isDirectory) {
+        const out = [];
+        await collectEntry(en, out);
+        if (out.length) { addFolder(en.name, out); folderCount++; }
+      } else if (en.isFile) {
+        await collectEntry(en, flat);
+      }
+    }
+    if (flat.length) addFiles(flat);
+    if (folderCount) log(`拖入的 ${folderCount} 个文件夹已加入「文件夹批量合并」，其文件不再进入普通列表。`);
   } else if (dt.files) {
     addFiles([...dt.files]);
   }
@@ -343,6 +435,7 @@ async function fileSink(fileHandle) {
 }
 
 function downloadBlob(blob, name) {
+  state.hadDownloads = true;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -357,6 +450,7 @@ function downloadBlob(blob, name) {
 /* ---------------- 选项 / 小工具 ---------------- */
 function readOptions() {
   return {
+    mergeMode: $('optMerge') ? $('optMerge').value : 'append',
     sheetMode: $('optSheet').value,
     dateMode: $('optDate').value,
     encoding: $('optEncoding').value,
@@ -374,6 +468,11 @@ function sameArr(a, b) {
 
 const withSource = (row, name, addSource) => (addSource ? row.concat([name]) : row);
 const shortName = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s.padEnd(n));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 文件名里不能出现的字符替换成下划线 */
+const sanitizeFileName = (s) =>
+  (String(s).replace(/[\\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || '合并结果');
 
 /* ============================================================
    阶段一：单个 xlsx -> CSV
@@ -534,6 +633,13 @@ async function mergeInto(target, fmt, items, store, opts) {
       await outTmp.close();
       downloadBlob(await store.blob('__out.xlsx'), target.name);
       log(`  已生成 ${target.name} 并开始下载`);
+    } else if (target.store) {
+      const outTmp = await store.create(target.name);
+      await writeXlsx(outTmp, csvStream(srcBlob), {
+        shouldCancel: () => state.cancelled,
+        onProgress: onProg,
+      });
+      await outTmp.close();
     } else {
       const fs = await fileSink(target.handle);
       state.outSink = fs;
@@ -565,6 +671,15 @@ async function mergeInto(target, fmt, items, store, opts) {
     return rows;
   }
 
+  if (target.store) {
+    const tmp = await store.create(target.name);
+    const writer = new CsvWriter(tmp, opts.encoding);
+    const rows = await mergeCsvs(items, writer, opts);
+    await writer.close();
+    await tmp.close();
+    return rows;
+  }
+
   const fs = await fileSink(target.handle);
   state.outSink = fs;
   try {
@@ -579,6 +694,74 @@ async function mergeInto(target, fmt, items, store, opts) {
   } finally {
     state.outSink = null;
   }
+}
+
+/* ============================================================
+   按 sheet 页合并：每个文件一张工作表（表名 = 文件名）
+   ============================================================ */
+async function mergeIntoSheets(target, items, store, opts) {
+  const used = new Set();
+  const sheets = items.map((it, idx) => ({
+    name: it.name.replace(/\.(xlsx|xlsm|csv)$/i, ''),
+    rows: (async function* () {
+      ctx.sub(idx / Math.max(1, items.length), `写入 ${shortName(it.name, 22)}`);
+      yield* csvStream(it.blob);
+      ctx.sub((idx + 1) / Math.max(1, items.length), `完成 ${shortName(it.name, 22)}`);
+    })(),
+  }));
+
+  const doWrite = (sink) => writeXlsxSheets(sink, sheets, {
+    shouldCancel: () => state.cancelled,
+  });
+
+  if (target.store) {
+    const outTmp = await store.create(target.name);
+    const res = await doWrite(outTmp);
+    await outTmp.close();
+    return res.rows;
+  }
+
+  if (target.download) {
+    const outTmp = await store.create('__out.xlsx');
+    const res = await doWrite(outTmp);
+    await outTmp.close();
+    downloadBlob(await store.blob('__out.xlsx'), target.name);
+    log(`  已生成 ${target.name}（${res.sheets} 个工作表）并开始下载`);
+    return res.rows;
+  }
+
+  const fs = await fileSink(target.handle);
+  state.outSink = fs;
+  try {
+    const res = await doWrite(fs.sink);
+    await fs.close();
+    log(`  Excel 写入完成：${res.sheets} 个工作表（${sheetNamesText(res.names)}）`);
+    return res.rows;
+  } catch (e) {
+    await fs.abort();
+    throw e;
+  } finally {
+    state.outSink = null;
+  }
+}
+
+const sheetNamesText = (names) => names.slice(0, 6).join('、') + (names.length > 6 ? ` 等 ${names.length} 个` : '');
+
+/* ============================================================
+   把多个临时文件打包成一个 ZIP
+   ============================================================ */
+async function buildZip(store, outputs, zipName) {
+  const t = await store.create(zipName);
+  const zw = new ZipWriter({ write: (u8) => t.write(u8) });
+  for (const o of outputs) {
+    await zw.begin(o.name);
+    const blob = await store.blob(o.storeName);
+    for await (const chunk of blob.stream()) await zw.write(chunk);
+    await zw.end();
+  }
+  await zw.finish();
+  await t.close();
+  return store.blob(zipName);
 }
 
 /* ============================================================
@@ -605,8 +788,18 @@ async function runJob(mode) {
     return;
   }
 
+  /* 按来源文件分 sheet 页（仅 xlsx 输出；CSV 输出下退回数据追加） */
+  let sheetsMode = opts.mergeMode === 'sheets' && mode !== 'to_csv';
+  if (sheetsMode && mode === 'merge_csv') {
+    logWarn('「仅合并已有 CSV」不支持按 sheet 页（sheet 页属于 Excel 概念），已按数据追加合并。');
+    sheetsMode = false;
+  }
+  if (sheetsMode && opts.outFormat !== 'xlsx') {
+    log('按 sheet 页合并只支持 Excel 输出，本次已自动切换为 .xlsx。');
+  }
+
   /* ---- 先选输出位置（借用户点击的有效期，和桌面版「另存为」一致） ---- */
-  const outFmt = (opts.outFormat === 'xlsx' && mode !== 'to_csv') ? 'xlsx' : 'csv';
+  const outFmt = ((opts.outFormat === 'xlsx' || sheetsMode) && mode !== 'to_csv') ? 'xlsx' : 'csv';
   let target = null;
   let dirTarget = null;
   if (mode === 'to_csv') {
@@ -622,6 +815,7 @@ async function runJob(mode) {
   state.busy = true;
   state.cancelled = false;
   state.outSink = null;
+  state.hadDownloads = false;
   hideResult();
   clearLog();
   setBusy(true);
@@ -751,11 +945,21 @@ async function runJob(mode) {
     /* ========== 阶段二 ========== */
     ctx.range(55, 80);
     ctx.file(0, 1, '合并中');
-    setProgress(55, `阶段 2/2：合并 ${items.length} 个 CSV`);
-    log(`阶段 2/2：合并 ${items.length} 个 CSV`);
+    setProgress(55, `阶段 2/2：${sheetsMode ? `按 sheet 页合并 ${items.length} 个文件` : `合并 ${items.length} 个 CSV`}`);
+    log(sheetsMode
+      ? `阶段 2/2：按 sheet 页合并 ${items.length} 个文件（每个文件一张工作表，表名 = 文件名）`
+      : `阶段 2/2：合并 ${items.length} 个 CSV`);
 
-    const mergedRows = await mergeInto(target, outFmt, items, store, opts);
+    const mergedRows = sheetsMode
+      ? await mergeIntoSheets(target, items, store, opts)
+      : await mergeInto(target, outFmt, items, store, opts);
     log('');
+
+    if (sheetsMode && target.handle) {
+      // 写 handle 的场景已在 mergeIntoSheets 里记录表名
+    } else if (sheetsMode) {
+      log(`  工作表：${items.length} 张（表名 = 文件名）`);
+    }
 
     setProgress(100, '完成');
     const secs = (performance.now() - t0) / 1000;
@@ -788,6 +992,179 @@ async function runJob(mode) {
     if (state.outSink) { try { await state.outSink.abort(); } catch (_) { /* 忽略 */ } state.outSink = null; }
     const keep = state.keepNames && state.keepNames.length;
     if (store && !keep) {
+      // 刚触发过下载：浏览器读取 blob URL 是异步的，稍等再清理临时区，避免下载内容缺失
+      if (state.hadDownloads) await sleep(3000);
+      try { await store.dispose(); } catch (_) { /* 忽略 */ }
+      state.store = null;
+    }
+    state.busy = false;
+    setBusy(false);
+  }
+}
+
+/* ============================================================
+   文件夹批量合并：每个文件夹 -> 一个合并文件（文件名 = 文件夹名）
+   可勾选打包为 ZIP
+   ============================================================ */
+async function runBatch() {
+  if (state.busy) return;
+
+  const opts = readOptions();
+  let mergeMode = opts.mergeMode;
+  let outFmt = opts.outFormat === 'xlsx' ? 'xlsx' : 'csv';
+  const folders = state.folders.filter((t) => t.files.length);
+  const wantZip = $('optZip') && $('optZip').checked;
+
+  if (!folders.length) {
+    logWarn('提示：请先添加至少一个文件夹（按钮添加或直接拖进来）。');
+    stageText.textContent = '请先添加文件夹';
+    return;
+  }
+  if (mergeMode === 'sheets' && outFmt !== 'xlsx') {
+    outFmt = 'xlsx';
+    log('按 sheet 页合并只能输出 Excel，已自动切换为 .xlsx。');
+  }
+
+  /* ---- 输出方式：ZIP 打包 / 选目标文件夹 / 逐个下载 ---- */
+  let dirHandle = null;
+  if (!wantZip && canPickDir()) {
+    const picked = await pickOutputDir();
+    if (!picked) return;
+    dirHandle = picked.handle || null;
+  }
+
+  state.busy = true;
+  state.cancelled = false;
+  state.outSink = null;
+  state.hadDownloads = false;
+  hideResult();
+  clearLog();
+  setBusy(true);
+  ctx.range(0, 100);
+  setProgress(0, '准备中…');
+
+  const t0 = performance.now();
+  let store = null;
+
+  try {
+    store = await createTempStore();
+    const outputs = [];
+    const usedOutNames = new Set();
+
+    for (let i = 0; i < folders.length; i++) {
+      if (state.cancelled) throw new CancelError();
+      const folder = folders[i];
+      ctx.range((i / folders.length) * 100, ((i + 1) / folders.length) * 100);
+      ctx.file(0, folder.files.length, folder.name);
+      ctx.sub(0);
+
+      log(`[${i + 1}/${folders.length}] 文件夹「${folder.name}」 — ${folder.files.length} 个文件`);
+
+      /* ---- 阶段一：xlsx 转 CSV（csv 直接用原文件） ---- */
+      const items = [];
+      for (let j = 0; j < folder.files.length; j++) {
+        if (state.cancelled) throw new CancelError();
+        const f = folder.files[j];
+        ctx.file(j, folder.files.length, f.name);
+        ctx.sub(0);
+
+        if (f.kind === 'csv') {
+          items.push({ name: f.name, blob: f.file });
+          ctx.sub(1);
+          continue;
+        }
+
+        const partName = `__b${i}_p${String(j).padStart(3, '0')}_${f.name.replace(/\.(xlsx|xlsm)$/i, '')}.csv`;
+        const t = await store.create(partName);
+        try {
+          await convertXlsxToCsv(f.file, f.name, t, opts);
+          await t.close();
+          items.push({ name: f.name, blob: await store.blob(partName) });
+        } catch (e) {
+          try { await t.close(); } catch (_) { /* 忽略 */ }
+          if (e instanceof CancelError) throw e;
+          logErr(`  [失败] ${f.name} : ${e.message}`);
+        }
+        ctx.sub(1);
+      }
+
+      if (!items.length) {
+        logErr(`  文件夹「${folder.name}」没有合并成功的文件，已跳过`);
+        continue;
+      }
+
+      /* ---- 输出名 = 文件夹名，重名自动加序号 ---- */
+      let outName = sanitizeFileName(folder.name) + '.' + outFmt;
+      let k = 2;
+      while (usedOutNames.has(outName.toLowerCase())) {
+        outName = `${sanitizeFileName(folder.name)}(${k++}).${outFmt}`;
+      }
+      usedOutNames.add(outName.toLowerCase());
+
+      /* ---- 阶段二：合并 ---- */
+      log(`  合并方式：${mergeMode === 'sheets' ? '每个文件一个 sheet 页（表名 = 文件名）' : '数据追加'} → ${outName}`);
+      let target;
+      if (dirHandle) {
+        target = { handle: await dirHandle.getFileHandle(outName, { create: true }), name: outName };
+      } else {
+        target = { store: true, name: outName };
+      }
+
+      const rows = mergeMode === 'sheets'
+        ? await mergeIntoSheets(target, items, store, opts)
+        : await mergeInto(target, outFmt, items, store, opts);
+
+      outputs.push({ name: outName, storeName: outName, rows, folder: folder.name });
+      log(`  → ${outName}：${rows.toLocaleString()} 行`);
+      ctx.sub(1);
+      log('');
+    }
+
+    if (!outputs.length) throw new Error('没有任何文件夹合并成功。');
+
+    /* ---- 交付 ---- */
+    if (wantZip) {
+      const zipName = `合并结果_${stamp()}.zip`;
+      ctx.range(95, 100);
+      ctx.file(0, 1, '打包 ZIP');
+      setProgress(95, `打包 ${outputs.length} 个文件为 ZIP…`);
+      const blob = await buildZip(store, outputs, zipName);
+      downloadBlob(blob, zipName);
+      log(`已生成 ${zipName}（${formatBytes(blob.size)}，含 ${outputs.length} 个合并文件）并开始下载`);
+      showResult([{ name: zipName, desc: `${outputs.length} 个文件 · ${formatBytes(blob.size)}` }], '批量合并完成（ZIP）');
+    } else if (dirHandle) {
+      log(`已把 ${outputs.length} 个文件写入所选文件夹。`);
+      showResult(outputs.map((o) => ({ name: o.name, desc: `${o.rows.toLocaleString()} 行 · ${o.folder}` })), '批量合并完成');
+    } else {
+      for (const o of outputs) {
+        downloadBlob(await store.blob(o.storeName), o.name);
+        await sleep(400);
+      }
+      log('已逐个触发下载（浏览器可能会询问是否允许下载多个文件）。');
+      showResult(outputs.map((o) => ({ name: o.name, desc: `${o.rows.toLocaleString()} 行` })), '批量合并完成');
+    }
+
+    setProgress(100, '完成');
+    const secs = (performance.now() - t0) / 1000;
+    log('='.repeat(52));
+    log(`全部完成：${outputs.length} 个文件夹，用时 ${formatDuration(secs)}`);
+    log('='.repeat(52));
+  } catch (e) {
+    if (e instanceof CancelError || state.cancelled) {
+      setProgress(0, '已取消');
+      log('');
+      logWarn('已取消。');
+    } else {
+      console.error(e);
+      setProgress(0, '失败');
+      log('');
+      logErr('[错误] ' + (e && e.message ? e.message : String(e)));
+    }
+  } finally {
+    if (state.outSink) { try { await state.outSink.abort(); } catch (_) { /* 忽略 */ } state.outSink = null; }
+    if (store) {
+      // 刚触发过下载：浏览器读取 blob URL 是异步的，稍等再清理临时区
+      if (state.hadDownloads) await sleep(3000);
       try { await store.dispose(); } catch (_) { /* 忽略 */ }
       state.store = null;
     }
@@ -850,6 +1227,7 @@ function setBusy(busy) {
   btnRun.disabled = busy;
   btnToCsv.disabled = busy;
   btnMergeCsv.disabled = busy;
+  if (btnBatchRun) btnBatchRun.disabled = busy;
   btnCancel.disabled = !busy;
   document.body.classList.toggle('is-busy', busy);
 }
@@ -871,6 +1249,7 @@ $('inputCsv').addEventListener('change', (e) => { addFiles([...e.target.files]);
 btnRun.addEventListener('click', () => runJob('full'));
 btnToCsv.addEventListener('click', () => runJob('to_csv'));
 btnMergeCsv.addEventListener('click', () => runJob('merge_csv'));
+if (btnBatchRun) btnBatchRun.addEventListener('click', runBatch);
 btnCancel.addEventListener('click', () => {
   state.cancelled = true;
   btnCancel.disabled = true;
@@ -878,15 +1257,175 @@ btnCancel.addEventListener('click', () => {
 });
 $('clearLog').addEventListener('click', clearLog);
 
+if ($('pickBatchFolder')) {
+  $('pickBatchFolder').addEventListener('click', async () => {
+    if (state.busy) return;
+    if (!canPickDir()) {
+      logWarn('当前浏览器不支持「选择文件夹」按钮（需要 Chrome / Edge）。可以把文件夹直接拖进上面的拖放区，效果一样。');
+      return;
+    }
+    let handle;
+    try {
+      handle = await window.showDirectoryPicker();
+    } catch (e) {
+      if (e && e.name !== 'AbortError' && e.name !== 'NotAllowedError') {
+        logErr('选择文件夹失败：' + (e.message || e));
+      }
+      return;
+    }
+    try {
+      // 扫描直接子文件夹（含可合并文件的才列出）+ 本层散装文件
+      const subs = [];
+      const rootFiles = [];
+      for await (const h of handle.values()) {
+        if (h.kind === 'file') {
+          try { rootFiles.push(await h.getFile()); } catch (_) { /* 忽略 */ }
+        } else if (h.kind === 'directory') {
+          const files = [];
+          await collectFromDirHandle(h, files);
+          if (files.some((f) => {
+            const k = kindOf(f.name.split(/[\\/]/).pop());
+            return k && k !== 'xls-old';
+          })) {
+            subs.push({ handle: h, name: h.name, files });
+          }
+        }
+      }
+      if (!subs.length) {
+        // 没有子文件夹：按老行为直接把整个文件夹作为一个任务
+        addFolder(handle.name, rootFiles);
+        return;
+      }
+      openSubFolderModal(handle, subs, rootFiles);
+    } catch (e) {
+      logErr('读取文件夹失败：' + (e.message || e));
+    }
+  });
+  $('clearFolders').addEventListener('click', () => {
+    if (state.busy) return;
+    state.folders = [];
+    renderFolders();
+  });
+}
+
+/* ---- 子文件夹勾选弹窗 ---- */
+function openSubFolderModal(parent, subs, rootFiles) {
+  state.pendingSubs = { parent, subs, rootFiles };
+  const mergeableRoot = rootFiles.some((f) => {
+    const k = kindOf(f.name.split(/[\\/]/).pop());
+    return k && k !== 'xls-old';
+  });
+
+  $('sfmParent').textContent =
+    `「${parent.name}」下有 ${subs.length} 个含 xlsx / csv 的子文件夹，勾选要加入的（可全选）：`;
+
+  const list = $('sfmList');
+  list.textContent = '';
+  for (const s of subs) {
+    const label = document.createElement('label');
+    label.className = 'sfm-item';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'sfm-check';
+    cb.checked = true;
+    cb.dataset.name = s.name;
+
+    const nm = document.createElement('span');
+    nm.className = 'sfm-name';
+    nm.textContent = s.name;
+    nm.title = s.name + '：' + s.files.map((f) => f.name).join('、');
+
+    const cnt = document.createElement('span');
+    cnt.className = 'sfm-count';
+    cnt.textContent = s.files.length + ' 个文件';
+
+    label.append(cb, nm, cnt);
+    list.appendChild(label);
+  }
+
+  const rootCheck = $('sfmIncludeRoot');
+  rootCheck.checked = false;
+  rootCheck.disabled = !mergeableRoot;
+  $('sfmRootLabel').textContent = mergeableRoot
+    ? `把「${parent.name}」里的散装文件（${rootFiles.filter((f) => kindOf(f.name.split(/[\\/]/).pop())).length} 个）也作为一个合并任务`
+    : '当前文件夹里没有散装的可合并文件';
+
+  $('subFolderModal').classList.remove('hidden');
+}
+
+function closeSubFolderModal() {
+  $('subFolderModal').classList.add('hidden');
+  state.pendingSubs = null;
+}
+
+function setupSubFolderModal() {
+  if (!$('subFolderModal')) return;
+  const close = () => closeSubFolderModal();
+  $('sfmClose').addEventListener('click', close);
+  $('sfmCancel').addEventListener('click', close);
+  $('subFolderModal').addEventListener('click', (e) => {
+    if (e.target === $('subFolderModal')) close();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('subFolderModal').classList.contains('hidden')) close();
+  });
+
+  $('sfmToggleAll').addEventListener('click', () => {
+    const boxes = [...document.querySelectorAll('#sfmList .sfm-check')];
+    const allChecked = boxes.every((b) => b.checked);
+    boxes.forEach((b) => { b.checked = !allChecked; });
+  });
+
+  $('sfmConfirm').addEventListener('click', () => {
+    const pending = state.pendingSubs;
+    if (!pending) return close();
+    const checked = [...document.querySelectorAll('#sfmList .sfm-check')]
+      .filter((b) => b.checked)
+      .map((b) => b.dataset.name);
+    let added = 0;
+    for (const s of pending.subs) {
+      if (checked.includes(s.name)) {
+        const before = state.folders.length;
+        addFolder(s.name, s.files);
+        if (state.folders.length > before) added++;
+      }
+    }
+    if ($('sfmIncludeRoot').checked && !$('sfmIncludeRoot').disabled) {
+      const before = state.folders.length;
+      addFolder(pending.parent.name, pending.rootFiles);
+      if (state.folders.length > before) added++;
+    }
+    log(added
+      ? `已从「${pending.parent.name}」加入 ${added} 个合并任务`
+      : '没有勾选任何项');
+    close();
+  });
+}
+setupSubFolderModal();
+
 $('optFormat').addEventListener('change', updateFormatHint);
 $('optSheet').addEventListener('change', updateFormatHint);
+if ($('optMerge')) {
+  $('optMerge').addEventListener('change', () => {
+    if ($('optMerge').value === 'sheets' && $('optFormat').value !== 'xlsx') {
+      $('optFormat').value = 'xlsx';
+    }
+    updateFormatHint();
+  });
+}
 
 function updateFormatHint() {
   const fmt = $('optFormat').value;
+  const mm = $('optMerge') ? $('optMerge').value : 'append';
   const hint = $('formatHint');
-  hint.textContent = fmt === 'xlsx'
-    ? 'Excel：单表上限 104 万行，超出自动分表'
-    : 'CSV：无行数上限，推荐';
+  if (mm === 'sheets') {
+    hint.textContent = '按 sheet 页合并：输出固定为 Excel 工作簿，每个文件一张表（表名 = 文件名）';
+  } else {
+    hint.textContent = fmt === 'xlsx'
+      ? 'Excel：单表上限 104 万行，超出自动分表'
+      : 'CSV：无行数上限，推荐';
+  }
 }
 
 /* ---------------- 能力检测 ---------------- */
@@ -909,4 +1448,5 @@ function initCapability() {
 initCapability();
 updateFormatHint();
 renderFiles();
-log('就绪。添加 xlsx 或 CSV 后选择操作即可 —— 全部在本机浏览器内完成，文件不会上传。');
+renderFolders();
+log('就绪。支持三种玩法：普通合并（追加 / 按 sheet 页）、仅转 CSV、文件夹批量合并（可打包 ZIP）。全部在本机浏览器内完成，文件不会上传。');

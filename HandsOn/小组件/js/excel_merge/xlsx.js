@@ -575,3 +575,153 @@ export function alignRow(row, srcHeader, baseHeader) {
     return (i !== undefined && i < row.length) ? row[i] : '';
   });
 }
+
+/** Excel 工作表名清洗：非法字符替换、31 字符截断、在 used 内去重 */
+export function sanitizeSheetName(raw, used) {
+  const usedSet = used || new Set();
+  let base = String(raw == null ? '' : raw)
+    .replace(/[\\/:*?\[\]]/g, ' ')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim();
+  if (!base) base = 'Sheet';
+  if (base.length > 31) base = base.slice(0, 31);
+  let name = base;
+  let k = 2;
+  while (usedSet.has(name.toLowerCase())) {
+    const suffix = '(' + k + ')';
+    name = base.slice(0, 31 - suffix.length) + suffix;
+    k++;
+  }
+  usedSet.add(name.toLowerCase());
+  return name;
+}
+
+/**
+ * 把多个行源写成「一个源一张命名工作表」的 xlsx（按 sheet 页合并）。
+ * @param {{write:(u8:Uint8Array)=>Promise<void>}} sink
+ * @param {{name:string, rows:AsyncIterable<string[]>}[]} sheets 每个源首行为表头
+ * @param {{onProgress?: (rows:number)=>void, shouldCancel?: ()=>boolean}} opts
+ */
+export async function writeXlsxSheets(sink, sheets, opts = {}) {
+  const onProgress = opts.onProgress || (() => {});
+  const shouldCancel = opts.shouldCancel || (() => false);
+  const zip = new ZipWriter(sink);
+
+  const usedNames = new Set();
+  const sheetNames = [];
+  let sheetNo = 0;
+  let total = 0;
+  let pending = '';
+
+  const flush = async (force = false) => {
+    if (pending.length < (1 << 18) && !force) return;
+    if (!pending) return;
+    const s = pending;
+    pending = '';
+    await zip.write(s);
+  };
+
+  const writeRow = (cells, rowNum) => {
+    const n = Math.min(cells.length, MAX_COLS);
+    let s = `<row r="${rowNum}">`;
+    for (let i = 0; i < n; i++) {
+      const v = cells[i];
+      if (v === '' || v == null) continue;
+      s += cellXml(colName(i) + rowNum, v);
+    }
+    s += '</row>';
+    pending += s;
+  };
+
+  for (const sh of sheets) {
+    const mainName = sanitizeSheetName(sh.name, usedNames);
+    let partNo = 0;
+    let rowsInSheet = 0;
+
+    const openSheet = async () => {
+      sheetNo++;
+      partNo++;
+      sheetNames.push(partNo === 1 ? mainName
+        : sanitizeSheetName(mainName.slice(0, 31 - (('' + partNo).length + 2)) + '(' + partNo + ')', usedNames));
+      await zip.begin(`xl/worksheets/sheet${sheetNo}.xml`);
+      await zip.write(SHEET_HEAD);
+      rowsInSheet = 0;
+    };
+    const closeSheet = async () => {
+      await flush(true);
+      await zip.write(SHEET_FOOT);
+      await zip.end();
+    };
+
+    await openSheet();
+    let header = null;
+    for await (const row of sh.rows) {
+      if (shouldCancel()) throw new Error('已取消');
+      if (header === null) {
+        header = Array.isArray(row) ? row.slice() : [];
+        writeRow(header, 1);
+        await flush();
+        continue;
+      }
+      if (rowsInSheet >= XLSX_MAX_DATA_ROWS) {
+        await closeSheet();
+        await openSheet();
+        writeRow(header, 1);
+      }
+      writeRow(row, rowsInSheet + 2);
+      rowsInSheet++;
+      total++;
+      if (total % 20000 === 0) onProgress(total);
+      await flush();
+    }
+    await closeSheet();
+    onProgress(total);
+  }
+
+  /* ---- 补上 xlsx 的骨架文件 ---- */
+  const sheetEntries = sheetNames
+    .map((name, i) => `<sheet name="${escapeXml(name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`)
+    .join('');
+  await zip.addText('xl/workbook.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+    + 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    + `<sheets>${sheetEntries}</sheets></workbook>`);
+
+  const relItems = sheetNames
+    .map((_, i) => `<Relationship Id="rId${i + 1}" `
+      + 'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+      + `Target="worksheets/sheet${i + 1}.xml"/>`)
+    .join('');
+  await zip.addText('xl/_rels/workbook.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + relItems
+    + `<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`
+    + '</Relationships>');
+
+  await zip.addText('xl/styles.xml', STYLES_XML);
+
+  const overrides = sheetNames
+    .map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" `
+      + 'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>')
+    .join('');
+  await zip.addText('[Content_Types].xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    + '<Default Extension="xml" ContentType="application/xml"/>'
+    + '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+    + overrides
+    + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+    + '</Types>');
+
+  await zip.addText('_rels/.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+    + '</Relationships>');
+
+  await zip.finish();
+  return { rows: total, sheets: sheetNo, names: sheetNames };
+}
