@@ -504,13 +504,27 @@ async function convertXlsxToCsv(file, entryName, sink, opts) {
   let done = 0;
   let sheetRows = 0;
 
+  // 每列里「文本型数字」（强制文本 / 文本格式的纯数字）有多少格、非空多少格。
+  // 某一列的这类格子过半，就把整列当作文本列，写回 Excel 时不再转数值，
+  // 否则 0012 会变成 12、长单号会变成 4.77E+17。
+  const colText = [];
+  const colFilled = [];
+  const countMask = (row, mask) => {
+    if (!mask) return;
+    for (let i = 0; i < row.length; i++) {
+      if (row[i] === '' || row[i] == null) continue;
+      colFilled[i] = (colFilled[i] || 0) + 1;
+      if (mask[i] === 1) colText[i] = (colText[i] || 0) + 1;
+    }
+  };
+
   for (const sh of sheets) {
     if (ctx.cancelled()) throw new CancelError();
     let first = true;
     let sheetHeader = baseHeader;
     let count = 0;
 
-    for await (const row of book.sheetRows(sh.path, opts.dateMode)) {
+    for await (const { row, mask } of book.sheetRowsWithMask(sh.path, opts.dateMode)) {
       if (ctx.cancelled()) throw new CancelError();
       done++;
       if (done % 5000 === 0) ctx.sub(estTotal ? done / estTotal : 0);
@@ -529,6 +543,7 @@ async function convertXlsxToCsv(file, entryName, sink, opts) {
           sheetHeader = baseHeader;
           await writer.writeRow(withSource(baseHeader, entryName, opts.addSource));
           log(`    注意：${sh.name} 首行不像表头，已按列号生成列名`);
+          countMask(row, mask);
           await writer.writeRow(withSource(row.slice(), entryName, opts.addSource));
           count++;
           continue;
@@ -541,12 +556,16 @@ async function convertXlsxToCsv(file, entryName, sink, opts) {
           continue;
         }
         sheetHeader = baseHeader;
-        await writer.writeRow(withSource(alignRow(row, sheetHeader, baseHeader), entryName, opts.addSource));
+        const aligned = alignRow(row, sheetHeader, baseHeader);
+        countMask(aligned, alignRow(mask || [], sheetHeader, baseHeader));
+        await writer.writeRow(withSource(aligned, entryName, opts.addSource));
         count++;
         continue;
       }
 
-      await writer.writeRow(withSource(alignRow(row, sheetHeader, baseHeader), entryName, opts.addSource));
+      const dataRow = alignRow(row, sheetHeader, baseHeader);
+      countMask(dataRow, alignRow(mask || [], sheetHeader, baseHeader));
+      await writer.writeRow(withSource(dataRow, entryName, opts.addSource));
       count++;
     }
 
@@ -557,13 +576,17 @@ async function convertXlsxToCsv(file, entryName, sink, opts) {
 
   await writer.close();
   if (baseHeader === null) throw new Error('没有读到任何表头（文件可能是空的）');
-  return { rows: totalRows, bytes: writer.bytes, sheets: sheetRows };
+
+  const textCols = baseHeader.filter((name, i) =>
+    colText[i] > 0 && colText[i] * 2 >= (colFilled[i] || 0));
+
+  return { rows: totalRows, bytes: writer.bytes, sheets: sheetRows, textCols };
 }
 
 /* ============================================================
    阶段二：合并多个 CSV
    ============================================================ */
-async function mergeCsvs(items, writer, opts) {
+async function mergeCsvs(items, writer, opts, meta) {
   const headers = [];
   for (const it of items) headers.push(await readCsvHeader(it.blob));
 
@@ -581,6 +604,16 @@ async function mergeCsvs(items, writer, opts) {
       for (const c of h) if (!merged.includes(c)) merged.push(c);
     }
     log(`  表头不一致，按表头名重排后合并（并集 ${merged.length} 列）`);
+  }
+
+  /* 文本列（源文件里是强制文本 / 文本型数字）按列名求并集，写回 Excel 时保留文本格式 */
+  if (meta) {
+    const textSet = new Set();
+    for (const it of items) {
+      if (!it.textCols) continue;
+      for (const c of it.textCols) textSet.add(c);
+    }
+    meta.textCols = merged.filter((c) => textSet.has(c));
   }
 
   await writer.writeRow(withSource(merged, '', opts.addSource));
@@ -624,10 +657,15 @@ async function mergeInto(target, fmt, items, store, opts) {
     const tmpName = '__merged_tmp.csv';
     const tmp = await store.create(tmpName);
     const writer = new CsvWriter(tmp, opts.encoding);
-    const rows = await mergeCsvs(items, writer, opts);
+    const meta = {};
+    const rows = await mergeCsvs(items, writer, opts, meta);
     await writer.close();
     await tmp.close();
     log(`  合并完成 ${rows.toLocaleString()} 行，正在写入 Excel…`);
+    if (meta.textCols && meta.textCols.length) {
+      log(`  保留文本格式的列（${meta.textCols.length}）：${meta.textCols.slice(0, 6).join('、')}`
+        + (meta.textCols.length > 6 ? ' 等' : ''));
+    }
     ctx.range(80, 100);
 
     const srcBlob = await store.blob(tmpName);
@@ -641,6 +679,7 @@ async function mergeInto(target, fmt, items, store, opts) {
       await writeXlsx(outTmp, csvStreamEncoded(srcBlob, opts.encoding), {
         shouldCancel: () => state.cancelled,
         onProgress: onProg,
+        textCols: meta.textCols,
       });
       await outTmp.close();
       downloadBlob(await store.blob('__out.xlsx'), target.name);
@@ -650,6 +689,7 @@ async function mergeInto(target, fmt, items, store, opts) {
       await writeXlsx(outTmp, csvStreamEncoded(srcBlob, opts.encoding), {
         shouldCancel: () => state.cancelled,
         onProgress: onProg,
+        textCols: meta.textCols,
       });
       await outTmp.close();
     } else {
@@ -659,6 +699,7 @@ async function mergeInto(target, fmt, items, store, opts) {
         const res = await writeXlsx(fs.sink, csvStreamEncoded(srcBlob, opts.encoding), {
           shouldCancel: () => state.cancelled,
           onProgress: onProg,
+          textCols: meta.textCols,
         });
         await fs.close();
         log(`  Excel 写入完成：${res.sheets} 个工作表`);
@@ -715,6 +756,7 @@ async function mergeIntoSheets(target, items, store, opts) {
   const used = new Set();
   const sheets = items.map((it, idx) => ({
     name: it.name.replace(/\.(xlsx|xlsm|csv)$/i, ''),
+    textCols: it.textCols || [],
     rows: (async function* () {
       ctx.sub(idx / Math.max(1, items.length), `写入 ${shortName(it.name, 22)}`);
       yield* rowsOf(it.blob, it.enc, opts);
@@ -937,7 +979,7 @@ async function runJob(mode) {
           const res = await convertXlsxToCsv(f.file, f.name, t, opts);
           await t.close();
           log(`  → 小计 ${res.rows.toLocaleString()} 行，${formatBytes(res.bytes)}`);
-          partFiles.push(partName);
+          partFiles.push({ name: partName, textCols: res.textCols });
           stage1Rows += res.rows;
         } catch (e) {
           try { await t.close(); } catch (_) { /* 忽略 */ }
@@ -952,7 +994,9 @@ async function runJob(mode) {
       log(`阶段 1 完成：${partFiles.length} 个 CSV，合计 ${stage1Rows.toLocaleString()} 行`);
       log('');
 
-      for (const p of partFiles) items.push({ name: p, blob: await store.blob(p), enc: opts.encoding });
+      for (const p of partFiles) {
+        items.push({ name: p.name, blob: await store.blob(p.name), enc: opts.encoding, textCols: p.textCols });
+      }
     }
 
     /* ========== 阶段二 ========== */
@@ -984,8 +1028,8 @@ async function runJob(mode) {
     /* ---- 中间文件 ---- */
     if (mode === 'full' && opts.keepParts) {
       log(`已保留 ${partFiles.length} 个中间 CSV，可在下方逐个下载。`);
-      state.keepNames = partFiles;
-      showResult(partFiles.map((n) => ({ name: n, desc: '中间 CSV', temp: true })), '完成（含中间文件）');
+      state.keepNames = partFiles.map((p) => p.name);
+      showResult(partFiles.map((p) => ({ name: p.name, desc: '中间 CSV', temp: true })), '完成（含中间文件）');
     } else {
       showResult([{ name: target.name, desc: `${mergedRows.toLocaleString()} 行` }], '完成');
     }
@@ -1090,9 +1134,14 @@ async function runBatch() {
         const partName = `__b${i}_p${String(j).padStart(3, '0')}_${f.name.replace(/\.(xlsx|xlsm)$/i, '')}.csv`;
         const t = await store.create(partName);
         try {
-          await convertXlsxToCsv(f.file, f.name, t, opts);
+          const res = await convertXlsxToCsv(f.file, f.name, t, opts);
           await t.close();
-          items.push({ name: f.name, blob: await store.blob(partName), enc: opts.encoding });
+          items.push({
+            name: f.name,
+            blob: await store.blob(partName),
+            enc: opts.encoding,
+            textCols: res.textCols,
+          });
         } catch (e) {
           try { await t.close(); } catch (_) { /* 忽略 */ }
           if (e instanceof CancelError) throw e;

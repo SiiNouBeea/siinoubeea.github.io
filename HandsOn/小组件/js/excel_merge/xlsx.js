@@ -2,8 +2,10 @@
    xlsx.js — xlsx 流式读取 + 流式写出
    ------------------------------------------------------------
    读：按 ZIP 条目流式解压 worksheet.xml，逐行解析 <row>，
-       共享字符串表 / 单元格样式（日期识别）一次性预载。
+       共享字符串表 / 单元格样式（日期识别、文本格式识别）一次性预载。
        长数字（18 位就诊流水号）原样输出，绝不走浮点，不会丢精度。
+       同时给出「文本掩码」：哪些格子原本是强制文本 / 文本型数字，
+       合并写回 xlsx 时按文本输出，不会被 Excel 改成科学计数法。
    写：流式生成 sheetN.xml 写进 ZIP，超过 Excel 单表上限自动分表。
    ============================================================ */
 
@@ -26,6 +28,8 @@ const MAX_COLS = 16384;
 /* ---------------- 通用小工具 ---------------- */
 const DIGITS_RE = /^[-+]?\d+(?:\.\d+)?$/;
 const DATE_LIKE_RE = /^\d{4}[-/年]\d{1,2}([-/月]\d{1,2})?(日)?([ T]\d{1,2}:\d{2}(:\d{2})?)?$/;
+/** 纯数字文本（整数 / 小数）：用来认「文本型数字」 */
+const NUMERIC_TEXT_RE = /^[-+]?\d+(?:\.\d+)?$/;
 
 /** 单元格引用 -> 0 基列号。'BC12' -> 54 */
 export function colIndex(ref) {
@@ -137,10 +141,11 @@ async function loadSharedStrings(zip) {
 function parseStyles(xml) {
   const dateStyles = new Set();
   const timeStyles = new Map();
-  if (!xml) return { dateStyles, timeStyles };
+  const textStyles = new Set();      // 被强制成文本的样式（内置 49 / 自定义 "@"）
+  if (!xml) return { dateStyles, timeStyles, textStyles };
 
   const cx = /<cellXfs[^>]*>([\s\S]*?)<\/cellXfs>/.exec(xml);
-  if (!cx) return { dateStyles, timeStyles };
+  if (!cx) return { dateStyles, timeStyles, textStyles };
 
   const ids = [];
   const xfRe = /<xf\b([^>]*?)\/?>/g;
@@ -159,6 +164,13 @@ function parseStyles(xml) {
   }
 
   ids.forEach((nid, idx) => {
+    // 文本格式：numFmtId 49 是内置的 "@"，自定义格式码去掉 [$-409] 之类的
+    // 区域标记后正好是 "@" 的也算。这类单元格写回时必须继续当文本。
+    if (nid === 49
+      || (custom.has(nid) && custom.get(nid).replace(/\[[^\]]*\]/g, '').trim() === '@')) {
+      textStyles.add(idx);
+    }
+
     let code;
     if (BUILTIN_DATE_IDS.has(nid)) code = 'yyyy-mm-dd';
     else if (custom.has(nid)) code = custom.get(nid);
@@ -171,7 +183,7 @@ function parseStyles(xml) {
     timeStyles.set(idx, /[hHsS]/.test(probe));
   });
 
-  return { dateStyles, timeStyles };
+  return { dateStyles, timeStyles, textStyles };
 }
 
 function parseSheetList(wbXml, relsXml, zip) {
@@ -217,6 +229,7 @@ export class XlsxBook {
     this.sheets = sheets;
     this.dateStyles = styles.dateStyles;
     this.timeStyles = styles.timeStyles;
+    this.textStyles = styles.textStyles || new Set();
     this.sst = sst;
   }
 
@@ -235,37 +248,56 @@ export class XlsxBook {
     }
   }
 
-  /** 流式逐行产出 list[str]，空单元格补空串保证列对齐 */
-  async *sheetRows(part, dateMode = 'smart') {
+  /** 流式产出每行 <row> 的原始 XML 片段 */
+  async *_rowSegments(part) {
     const dec = new TextDecoder('utf-8');
     const re = /<row\b[^>]*\/>|<row\b[^>]*>[\s\S]*?<\/row>/g;
     let buf = '';
 
     const drain = (text) => {
-      const rows = [];
+      const segs = [];
       re.lastIndex = 0;
       let last = 0;
       let m;
       while ((m = re.exec(text))) {
-        rows.push(this._parseRow(m[0], dateMode));
+        segs.push(m[0]);
         last = re.lastIndex;
       }
-      return { rows, rest: last ? text.slice(last) : text };
+      return { segs, rest: last ? text.slice(last) : text };
     };
 
     for await (const chunk of this.zip.stream(part)) {
       buf += dec.decode(chunk, { stream: true });
-      const { rows, rest } = drain(buf);
+      const { segs, rest } = drain(buf);
       buf = rest;
-      for (const r of rows) yield r;
+      for (const s of segs) yield s;
     }
     buf += dec.decode();
-    const { rows } = drain(buf);
-    for (const r of rows) yield r;
+    const { segs } = drain(buf);
+    for (const s of segs) yield s;
+  }
+
+  /** 流式逐行产出 list[str]，空单元格补空串保证列对齐 */
+  async *sheetRows(part, dateMode = 'smart') {
+    for await (const seg of this._rowSegments(part)) {
+      yield this._parseRow(seg, dateMode).row;
+    }
+  }
+
+  /**
+   * 同 sheetRows，但同时给出「文本掩码」：mask[i] === 1 表示这一格原本是
+   * 文本型数字（强制文本格式 / 共享字符串里的纯数字），写回 Excel 时不能被
+   * 当成数值 —— 否则 0012 会变成 12、18 位单号会变成 4.77E+17。
+   */
+  async *sheetRowsWithMask(part, dateMode = 'smart') {
+    for await (const seg of this._rowSegments(part)) {
+      yield this._parseRow(seg, dateMode);
+    }
   }
 
   _parseRow(seg, dateMode) {
     const out = [];
+    const mask = [];
     const re = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
     let m;
     let next = 0;
@@ -285,18 +317,23 @@ export class XlsxBook {
       const sidx = sm ? Number(sm[1]) : -1;
 
       let val = '';
+      let text = 0;
       if (t === 's') {
         const vm = /<v>([\s\S]*?)<\/v>/.exec(inner);
         if (vm) {
           const i = Number(vm[1]);
           val = (i >= 0 && i < this.sst.length) ? this.sst[i] : '';
         }
+        // 共享字符串里的纯数字：源文件本就是文本，写回时保持文本
+        if (NUMERIC_TEXT_RE.test(val)) text = 1;
       } else if (t === 'inlineStr') {
         const im = /<is>([\s\S]*?)<\/is>/.exec(inner);
         val = im ? parseTextRuns(im[1]) : '';
+        if (NUMERIC_TEXT_RE.test(val)) text = 1;
       } else if (t === 'str' || t === 'e') {
         const vm = /<v>([\s\S]*?)<\/v>/.exec(inner);
         val = vm ? unescapeXml(vm[1]) : '';
+        if (t === 'str' && NUMERIC_TEXT_RE.test(val)) text = 1;
       } else if (t === 'b') {
         const vm = /<v>([\s\S]*?)<\/v>/.exec(inner);
         val = (vm && vm[1].trim() === '1') ? '1' : '0';
@@ -310,14 +347,17 @@ export class XlsxBook {
             val = serialToText(raw, this.timeStyles.get(sidx) || false, dateMode);
           } else {
             val = raw;      // 长数字原样保留，绝不转 float
+            // 数值格但套了强制文本格式：Excel 里显示的就是那串字符，保持文本
+            if (sidx >= 0 && this.textStyles.has(sidx) && NUMERIC_TEXT_RE.test(raw)) text = 1;
           }
         }
       }
 
-      while (out.length < idx) out.push('');
+      while (out.length < idx) { out.push(''); mask.push(0); }
       out[idx] = val;
+      mask[idx] = text;
     }
-    return out;
+    return { row: out, mask };
   }
 }
 
@@ -357,25 +397,41 @@ const D_RE = /^(\d{4})-(\d{1,2})-(\d{1,2})$/;
 
 const STYLE_DATE = 1;
 const STYLE_DATETIME = 2;
+const STYLE_INT = 3;        // 整数按 "0" 显示，避免 Excel 把长整数显示成 1.23E+11
 
 function dateSerial(y, mo, d, h = 0, mi = 0, s = 0) {
   const days = (Date.UTC(y, mo - 1, d) - Date.UTC(1899, 11, 30)) / 86400000;
   return days + (h * 3600 + mi * 60 + s) / 86400;
 }
 
-/** 把一个文本单元格还原成合适的 Excel 单元格 XML */
-function cellXml(ref, value) {
+const textCell = (ref, s) =>
+  `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(s)}</t></is></c>`;
+
+/**
+ * 把一个文本单元格还原成合适的 Excel 单元格 XML。
+ * @param {string} ref 单元格引用（如 'B3'）
+ * @param {any} value 值
+ * @param {boolean} forceText 源文件里这一格是强制文本 —— 一律按文本写出
+ */
+function cellXml(ref, value, forceText) {
   if (value === '' || value == null) return '';
   const s = String(value);
 
+  // 源文件就是文本（强制文本格式 / 文本型数字），原样保留，绝不改成数值
+  if (forceText) return textCell(ref, s);
+  // 前导 0（0001、0012.50）：写成数值会把这些 0 吃掉，只能保持文本
+  if (/^[-+]?0\d/.test(s)) return textCell(ref, s);
+
   if (INT_RE.test(s)) {
-    if (s.replace('-', '').length >= 15) return `<c r="${ref}" t="inlineStr"><is><t>${escapeXml(s)}</t></is></c>`;
+    const digits = s.replace('-', '').length;
+    if (digits >= 15) return textCell(ref, s);              // 超出双精度，写数值会丢精度
+    if (digits >= 12) return `<c r="${ref}" s="${STYLE_INT}"><v>${s}</v></c>`;  // 防止显示成科学计数法
     return `<c r="${ref}"><v>${s}</v></c>`;
   }
   if (FLOAT_RE.test(s)) {
-    if (s.replace('-', '').replace('.', '').length >= 15) return `<c r="${ref}" t="inlineStr"><is><t>${escapeXml(s)}</t></is></c>`;
+    if (s.replace('-', '').replace('.', '').length >= 15) return textCell(ref, s);
     const n = Number(s);
-    if (!isFinite(n)) return `<c r="${ref}" t="inlineStr"><is><t>${escapeXml(s)}</t></is></c>`;
+    if (!isFinite(n)) return textCell(ref, s);
     return `<c r="${ref}"><v>${s}</v></c>`;
   }
 
@@ -390,24 +446,26 @@ function cellXml(ref, value) {
     if (isFinite(v)) return `<c r="${ref}" s="${STYLE_DATE}"><v>${v}</v></c>`;
   }
 
-  return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(s)}</t></is></c>`;
+  return textCell(ref, s);
 }
 
 const STYLES_XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
   + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-  + '<numFmts count="2">'
+  + '<numFmts count="3">'
   + '<numFmt numFmtId="164" formatCode="yyyy\\-mm\\-dd"/>'
   + '<numFmt numFmtId="165" formatCode="yyyy\\-mm\\-dd\\ hh:mm:ss"/>'
+  + '<numFmt numFmtId="166" formatCode="0"/>'
   + '</numFmts>'
   + '<fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>'
   + '<fills count="2"><fill><patternFill patternType="none"/></fill>'
   + '<fill><patternFill patternType="gray125"/></fill></fills>'
   + '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
   + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-  + '<cellXfs count="3">'
+  + '<cellXfs count="4">'
   + '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
   + '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
   + '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+  + '<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
   + '</cellXfs>'
   + '<cellStyles count="1"><cellStyle name="常规" xfId="0" builtinId="0"/></cellStyles>'
   + '</styleSheet>';
@@ -422,16 +480,19 @@ const SHEET_FOOT = '</sheetData></worksheet>';
  * 把「行的可迭代对象」写成 xlsx。
  * @param {{write:(u8:Uint8Array)=>Promise<void>}} sink
  * @param {AsyncIterable<string[]>} rows 第一行作为表头，会重复写进每张分表
- * @param {{onProgress?: (rows:number)=>void, shouldCancel?: ()=>boolean}} opts
+ * @param {{onProgress?: (rows:number)=>void, shouldCancel?: ()=>boolean, textCols?: string[]}} opts
+ *        textCols：表头名列表，这些列整体按文本写出（源文件里是强制文本）
  */
 export async function writeXlsx(sink, rows, opts = {}) {
   const onProgress = opts.onProgress || (() => {});
   const shouldCancel = opts.shouldCancel || (() => false);
+  const textCols = new Set(opts.textCols || []);
   const zip = new ZipWriter(sink);
 
   const sheetNames = [];
   let sheetNo = 0;
   let header = null;
+  let textIdx = null;
   let rowsInSheet = 0;
   let total = 0;
   let pending = '';
@@ -464,7 +525,7 @@ export async function writeXlsx(sink, rows, opts = {}) {
     for (let i = 0; i < n; i++) {
       const v = cells[i];
       if (v === '' || v == null) continue;
-      s += cellXml(colName(i) + rowNum, v);
+      s += cellXml(colName(i) + rowNum, v, !!(textIdx && textIdx.has(i)));
     }
     s += '</row>';
     pending += s;
@@ -474,6 +535,8 @@ export async function writeXlsx(sink, rows, opts = {}) {
     if (shouldCancel()) throw new Error('已取消');
     if (header === null) {
       header = Array.isArray(row) ? row.slice() : [];
+      textIdx = new Set();
+      header.forEach((h, i) => { if (textCols.has(String(h))) textIdx.add(i); });
       await openSheet();
       writeRow(header, 1);
       await flush();
@@ -621,13 +684,13 @@ export async function writeXlsxSheets(sink, sheets, opts = {}) {
     await zip.write(s);
   };
 
-  const writeRow = (cells, rowNum) => {
+  const writeRow = (cells, rowNum, textIdx) => {
     const n = Math.min(cells.length, MAX_COLS);
     let s = `<row r="${rowNum}">`;
     for (let i = 0; i < n; i++) {
       const v = cells[i];
       if (v === '' || v == null) continue;
-      s += cellXml(colName(i) + rowNum, v);
+      s += cellXml(colName(i) + rowNum, v, !!(textIdx && textIdx.has(i)));
     }
     s += '</row>';
     pending += s;
@@ -635,6 +698,7 @@ export async function writeXlsxSheets(sink, sheets, opts = {}) {
 
   for (const sh of sheets) {
     const mainName = sanitizeSheetName(sh.name, usedNames);
+    const sheetTextCols = new Set(sh.textCols || []);
     let partNo = 0;
     let rowsInSheet = 0;
 
@@ -655,20 +719,23 @@ export async function writeXlsxSheets(sink, sheets, opts = {}) {
 
     await openSheet();
     let header = null;
+    let textIdx = null;
     for await (const row of sh.rows) {
       if (shouldCancel()) throw new Error('已取消');
       if (header === null) {
         header = Array.isArray(row) ? row.slice() : [];
-        writeRow(header, 1);
+        textIdx = new Set();
+        header.forEach((h, i) => { if (sheetTextCols.has(String(h))) textIdx.add(i); });
+        writeRow(header, 1, textIdx);
         await flush();
         continue;
       }
       if (rowsInSheet >= XLSX_MAX_DATA_ROWS) {
         await closeSheet();
         await openSheet();
-        writeRow(header, 1);
+        writeRow(header, 1, textIdx);
       }
-      writeRow(row, rowsInSheet + 2);
+      writeRow(row, rowsInSheet + 2, textIdx);
       rowsInSheet++;
       total++;
       if (total % 20000 === 0) onProgress(total);
