@@ -12,6 +12,7 @@ import { openXlsx, writeXlsx, writeXlsxSheets, looksLikeHeader, alignRow } from 
 import { ZipWriter } from './zip.js';
 import {
   CsvWriter, csvStream, csvStreamEncoded, readCsvHeader, formatBytes, formatDuration,
+  repairHeaders, demojibake,
 } from './csv.js';
 
 /* ---------------- DOM ---------------- */
@@ -641,22 +642,77 @@ async function convertXlsxToCsv(file, entryName, sink, opts) {
 /* ============================================================
    阶段二：合并多个 CSV
    ============================================================ */
+
+/** 去掉「乱码还原后多出来的重复列」，普通的重名列仍然保留 */
+function dedupeHeader(names, fixed) {
+  const out = [];
+  const firstAt = new Map();
+  for (let i = 0; i < names.length; i++) {
+    const nm = names[i];
+    const first = firstAt.get(nm);
+    if (first !== undefined) {
+      if (fixed.has(i) || fixed.has(first)) continue;   // 同一列的乱码副本
+    } else {
+      firstAt.set(nm, i);
+    }
+    out.push(nm);
+  }
+  return out;
+}
+
 async function mergeCsvs(items, writer, opts, meta) {
-  const headers = [];
-  for (const it of items) headers.push(await readCsvHeader(it.blob));
+  const raws = [];
+  for (const it of items) raws.push(((await readCsvHeader(it.blob, it.enc)) || []));
+
+  /* 先把各表能确认正常的列名收集起来，再整体还原一次——
+     这样「一张表正常、另一张表整片乱码」时，乱码那张也能对上 */
+  const knownNames = new Set();
+  for (const raw of raws) {
+    for (const n of repairHeaders(raw).clean) knownNames.add(n);
+  }
+
+  const headers = [];      // 修复乱码后的表头，保持原始列位置
+  const repaired = [];     // 每个 part：被还原过的列下标
+  let repairedCount = 0;
+
+  for (let p = 0; p < raws.length; p++) {
+    const rep = repairHeaders(raws[p], knownNames);
+    repairedCount += rep.fixed.size;
+    headers.push(rep.names);
+    repaired.push(rep.fixed);
+  }
+  if (repairedCount) {
+    log(`  已修正 ${repairedCount} 个乱码表头（UTF-8 被当成 GBK 解的那种）`);
+  }
 
   const base = headers[0];
   const allSame = !!base && headers.every((h) => h && sameArr(h, base));
 
   let merged;
   if (allSame) {
-    merged = base.slice();
-    log('  表头完全一致，按列顺序直通合并');
+    merged = dedupeHeader(base, repaired[0]);
+    if (merged.length !== base.length) {
+      log(`  表头完全一致，忽略 ${base.length - merged.length} 个乱码重复列后直通合并`);
+    } else {
+      log('  表头完全一致，按列顺序直通合并');
+    }
   } else {
+    /* 并集；同一列被乱码写了两遍的只留一列（真的重名列仍然保留） */
     merged = [];
-    for (const h of headers) {
-      if (!h) continue;
-      for (const c of h) if (!merged.includes(c)) merged.push(c);
+    const seen = new Map();     // 名字 -> { part, idx }
+    for (let p = 0; p < headers.length; p++) {
+      const h = headers[p] || [];
+      for (let i = 0; i < h.length; i++) {
+        const c = h[i];
+        const prev = seen.get(c);
+        if (prev) {
+          const fromRepair = repaired[p].has(i) || repaired[prev.part].has(prev.idx);
+          if (fromRepair) continue;
+        } else {
+          seen.set(c, { part: p, idx: i });
+        }
+        merged.push(c);
+      }
     }
     log(`  表头不一致，按表头名重排后合并（并集 ${merged.length} 列）`);
   }
@@ -666,7 +722,7 @@ async function mergeCsvs(items, writer, opts, meta) {
     const textSet = new Set();
     for (const it of items) {
       if (!it.textCols) continue;
-      for (const c of it.textCols) textSet.add(c);
+      for (const c of it.textCols) textSet.add(demojibake(c));
     }
     meta.textCols = merged.filter((c) => textSet.has(c));
   }
